@@ -32,21 +32,25 @@ void maxtree_union_by_rank(
     index_t cc_root_a = sets[set_a].load();
     index_t cc_root;
 
+    // Every child is attached to e.a_ (the pixel owning the edge) rather than
+    // to the component root of its set. Both have the same value, so the
+    // max-tree is unchanged, but each pixel now gets at most one child per
+    // edge with a_ == pixel, which bounds the in-degree by 4 in 2-d (4-conn.).
     if (parents[cc_root_b] != cc_root_b)
     { 
-      // Parent of cc_root_b was set earlier. Make sure to set the parent
-      // of cc_root_a to cc_root_b, to have a path to the lower partition.
+      // Parent of cc_root_b was set earlier (it lies in a lower partition).
       // This can happen if there are nodes in the connected component 
       // with the same image value (and higher index) as the connected
       // component root, but are processed earlier.
-      cc_root = cc_root_b;
-      
-      parents[cc_root_a] = cc_root_b;
+      // Let cc_root_a take over that parent, and hang cc_root_b below e.a_.
+      cc_root = cc_root_a;
+      parents[cc_root_a] = parents[cc_root_b];
+      parents[cc_root_b] = e.a_;
     }
     else
     {
       cc_root = cc_root_a;
-      parents[cc_root_b] = cc_root_a;
+      parents[cc_root_b] = e.a_;
     }
 
     merge_sets(sets, set_a, set_b, cc_root);
