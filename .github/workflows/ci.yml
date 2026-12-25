@@ -1,0 +1,36 @@
+# Builds the tests in Release and Debug on Linux (GCC), Windows (MSVC) and
+# macOS (Apple Clang), warnings as errors, and runs the quick set on every
+# push to main and every pull request (or by hand, from the Actions tab).
+# Changes to the documentation alone (Markdown, docs/, LICENSE) start no run.
+name: CI
+
+on:
+  push:
+    branches: [main]
+    paths-ignore: ['**.md', 'docs/**', 'LICENSE']
+  pull_request:
+    paths-ignore: ['**.md', 'docs/**', 'LICENSE']
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        build_type: [Release, Debug]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: >
+          cmake -S . -B build
+          -DCMAKE_BUILD_TYPE=${{ matrix.build_type }}
+          -DPMT_NATIVE=OFF -DPMT_BUILD_APPS=OFF
+          -DCMAKE_COMPILE_WARNING_AS_ERROR=ON
+      # --config and -C pick the build type with Visual Studio, which builds
+      # every type in one folder; on Linux they change nothing.
+      - name: Build
+        run: cmake --build build --config ${{ matrix.build_type }} -j4
+      - name: Test
+        run: ctest --test-dir build -C ${{ matrix.build_type }} -L quick --output-on-failure
