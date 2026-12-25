@@ -1,0 +1,400 @@
+"""User-defined leaffix attributes, compiled at run time.
+
+Write the attribute in C++, as a struct Attribute with two static functions:
+w, the attribute of one pixel, and oplus(a, b), the attribute of two
+disjoint pixel sets from theirs (associative; a is always the set nearer
+the root, and the result must not depend on the order of a node's
+children). leaffix gives every node the oplus of w over its subtree.
+
+    import pypmt, pmt_jit as jit
+
+    contrast = jit.compile(\"\"\"
+    struct Attribute {
+        std::uint32_t area;
+        std::uint32_t leftmost_col;
+        float contrast;
+
+        static Attribute w(std::uint32_t col, float f, float par_f) {
+            return {1, col, f - par_f};
+        }
+        static Attribute oplus(const Attribute& a, const Attribute& b) {
+            return {a.area + b.area, std::min(a.leftmost_col, b.leftmost_col), std::max(a.contrast, b.contrast)};
+        }
+    };
+    \"\"\")
+    parents = pypmt.maxtree(image)
+    attr = contrast.leaffix(pypmt.sort_edges(parents), image=image, parents=parents)  # one row per node
+
+The parameters of w say what it reads of its pixel, by name, in any order:
+    col, row, slice   its coordinates (x, y, z)
+    index             its flat index in C order
+    f                 its value in the image (Value: the image's type,
+                      std::uint8_t, ..., std::int64_t, float or double;
+                      integer arithmetic on it can wrap around)
+    par_f             the value of its parent in the max-tree (the root's
+                      own)
+    any other name    its value in an array of that name, one value per pixel,
+                      passed to leaffix by keyword (as leaffix(edges,
+                      background=b) for w(float background)); the
+                      parameter's type (a scalar, as the fields', or Value)
+                      is the array's, converted to it if NumPy can do so
+                      safely. For other per-pixel inputs, such as a filtered
+                      version of the image. A parameter std::array<T, k>
+                      takes k values per pixel: an array of shape
+                      image.shape + (k,), as an RGB image for
+                      w(std::array<std::uint8_t, 3> rgb).
+Only those are computed. The fields are the struct's data members, scalars
+(std::uint32_t, float, bool, ..., or Value: the image's type) or
+std::array<T, k> of one, returned as a NumPy structured array with the same
+names (a std::array as a column of k values, attr["name"] of shape (n, k)).
+The text may also hold helper functions and types; Index (std::uint32_t)
+and Value are defined, and <algorithm>, <array>, <cmath>, <cstdint>,
+<limits> are included.
+
+pmt_jit puts the text into a C++ file around pmt's parallel leaffix
+(pmt/attribute/leaffix.hpp), for (un)signed 8, 16, 32 and 64-bit integer and
+float32 or float64 images (one library each) and 32-bit node indices (fewer than 2^32 pixels), compiles it
+with the compiler and flags pmt was built with, caches the shared library
+(by a hash of the source and flags) and calls it through ctypes. The first
+use takes a few seconds (the compiler); later uses, also in later sessions,
+load the cached library. source() shows the whole file.
+
+Generated from python/pmt_jit.py.in by CMake (PMT_BUILD_PYTHON); the
+compiler, flags and include paths below are the build's.
+"""
+
+import ctypes
+import hashlib
+import os
+import re
+import subprocess
+import tempfile
+
+import numpy as np
+
+CXX = "@CMAKE_CXX_COMPILER@"
+FLAGS = "@PMT_JIT_FLAGS@".split()
+INCLUDES = ["@PMT_SOURCE_DIR@/include"]
+CACHE = os.environ.get("PMT_JIT_CACHE", os.path.join(os.path.expanduser("~"), ".cache", "pmt_jit"))
+
+# C++ scalar types a field may have, and their NumPy types.
+_FIELD_TYPES = {
+    "bool": "b1", "float": "f4", "double": "f8",
+    "char": "i1", "signed char": "i1", "unsigned char": "u1",
+    "short": "i2", "unsigned short": "u2", "int": "i4", "unsigned": "u4", "unsigned int": "u4",
+    "long long": "i8", "unsigned long long": "u8", "std::size_t": "u8", "size_t": "u8",
+    **{f"{p}{s}int{b}_t": f"{'u' if s else 'i'}{b // 8}" for p in ("", "std::") for s in ("", "u")
+       for b in (8, 16, 32, 64)},
+}
+
+
+_SOURCE = """\
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <exception>
+#include <limits>
+#include <span>
+#include <type_traits>
+
+#include "pmt/attribute/edges.hpp"
+#include "pmt/attribute/leaffix.hpp"
+#include "pmt/common/restrict.hpp"
+#include "pmt/parallel/numa.hpp"
+
+namespace {{
+
+using Index = std::uint32_t;
+using Value = {value};
+
+// ---- the user's code
+{user}
+// ----
+
+static_assert(std::is_standard_layout_v<Attribute> && std::is_trivially_copyable_v<Attribute>,
+              "Attribute must be a plain struct");
+static_assert(sizeof(Attribute) == {itemsize}, "Attribute's layout does not match the fields pmt_jit found");
+{offsets}
+
+}}  // namespace
+
+extern "C" int pmt_jit_leaffix(const void* edges_data, std::uint64_t n, void* out, const void* image_data,
+                               const void* parent_data, const void* const* aux_data, std::uint64_t width, std::uint64_t height,
+                               std::uint64_t depth, std::uint64_t threads, char* error, std::uint64_t error_size) {{
+    try {{
+        const Value* PMT_RESTRICT image = static_cast<const Value*>(image_data);
+        const Index* PMT_RESTRICT parent = static_cast<const Index*>(parent_data);
+        (void)image, (void)parent, (void)aux_data, (void)width, (void)height, (void)depth;
+{aux}        pmt::ThreadPool::instance().set_keep_caller_pinned(false);  // the caller keeps its CPUs
+        pmt::numa::ThreadLimit limit(threads == 0 ? pmt::numa::available_threads() : threads);
+        const auto w = [=](Index v) -> Attribute {{
+            (void)v;
+{inputs}            return Attribute::w({arguments});
+        }};
+        const auto oplus = [](const Attribute& a, const Attribute& b) -> Attribute {{ return Attribute::oplus(a, b); }};
+        const std::span<const pmt::TreeEdge<Index>> edges(static_cast<const pmt::TreeEdge<Index>*>(edges_data), n);
+        pmt::leaffix<Index>(edges, std::span<Attribute>(static_cast<Attribute*>(out), n), w, oplus);
+        return 0;
+    }} catch (const std::exception& e) {{
+        std::strncpy(error, e.what(), error_size - 1);
+        error[error_size - 1] = 0;
+        return 1;
+    }}
+}}
+"""
+
+# The image types, as pypmt.maxtree takes them.
+_VALUE_TYPES = {np.dtype(t).str: c for t, c in [
+    ("uint8", "std::uint8_t"), ("uint16", "std::uint16_t"), ("uint32", "std::uint32_t"),
+    ("uint64", "std::uint64_t"), ("int8", "std::int8_t"), ("int16", "std::int16_t"),
+    ("int32", "std::int32_t"), ("int64", "std::int64_t"),
+    ("float32", "float"), ("float64", "double")]}
+
+# leaffix's own arguments, which no array passed by keyword may be named.
+_LEAFFIX_ARGUMENTS = ("self", "edges", "image", "parents", "shape", "threads")
+
+# The pixel inputs w can take: how the generated code computes each, and
+# whether it reads the image or the parents.
+INPUTS = {
+    "col": ("const std::uint32_t col = std::uint32_t(v % width);", False, False),
+    "row": ("const std::uint32_t row = std::uint32_t(v / width % height);", False, False),
+    "slice": ("const std::uint32_t slice = std::uint32_t(v / (width * height));", False, False),
+    "index": ("const std::uint32_t index = v;", False, False),
+    "f": ("const Value f = image[v];", True, False),
+    "par_f": ("const Value par_f = image[parent[v]];", True, True),
+}
+
+
+def _split(text):
+    """text split at the commas outside <...> (as in std::array<float, 3>)."""
+    parts, depth, start = [], 0, 0
+    for i, c in enumerate(text):
+        depth += {"<": 1, ">": -1}.get(c, 0)
+        if c == "," and depth == 0:
+            parts.append(text[start:i])
+            start = i + 1
+    parts.append(text[start:])
+    return [p.strip() for p in parts if p.strip()]
+
+
+def _type(type_name):
+    """(element type, k) of a scalar type (k None) or std::array<T, k>, or
+    None if it is neither. The element type is a scalar, Value or Index."""
+    type_name = re.sub(r"\s+", " ", re.sub(r"\bconst\b|&", " ", type_name)).strip()
+    match = re.fullmatch(r"std::array ?< ?(.+?) ?, ?(\d+) ?>", type_name)
+    element, k = (match.group(1), int(match.group(2))) if match else (type_name, None)
+    if element not in _FIELD_TYPES and element not in ("Value", "Index") or k == 0:
+        return None
+    return element, k
+
+
+def _numpy_type(element, value):
+    return value if element == "Value" else np.dtype("u4" if element == "Index" else _FIELD_TYPES[element])
+
+
+def _cpp_type(element, k):
+    return element if k is None else f"std::array<{element}, {k}>"
+
+
+def _strip_comments(code):
+    return re.sub(r"//[^\n]*|/\*.*?\*/", " ", code, flags=re.S)
+
+
+def _braces(code, start):
+    """The index just past the brace block that opens at code[start]."""
+    depth = 0
+    for i in range(start, len(code)):
+        depth += {"{": 1, "}": -1}.get(code[i], 0)
+        if depth == 0:
+            return i + 1
+    raise ValueError("unbalanced braces")
+
+
+def _parse(user):
+    """The fields [(name, element type, k)] of struct Attribute, the names of
+    w's parameters and its arrays [(name, element type, k)]."""
+    code = _strip_comments(user)
+    match = re.search(r"\bstruct\s+Attribute\s*\{", code)
+    if not match:
+        raise ValueError("the code must define struct Attribute { ... };")
+    end = _braces(code, match.end() - 1)
+    body = code[match.end():end - 1]
+    flat, i = "", 0  # the body with nested blocks (function bodies, initializers) cut out
+    while i < len(body):
+        if body[i] == "{":
+            j = _braces(body, i)
+            flat += ";" if re.search(r"\)[^;()]*$", flat) else ""  # a function body ends a declaration
+            i = j
+        else:
+            flat += body[i]
+            i += 1
+    fields, w_parameters = [], None
+    for statement in flat.split(";"):
+        statement = re.sub(r"\b(public|private|protected)\s*:", " ", statement).strip()
+        if not statement:
+            continue
+        function = re.search(r"\b(w|oplus)\s*\(([^()]*)\)", statement)
+        if function:
+            if function.group(1) == "w":
+                w_parameters = _split(function.group(2))
+            continue
+        if "(" in statement or re.match(r"(static|using|typedef|friend|enum|struct|class|template)\b", statement):
+            continue
+        statement = re.sub(r"=[^,]*", "", statement)  # default member initializers
+        declarators = _split(statement)
+        first = re.fullmatch(r"(.*?)\s*\b(\w+)", declarators[0], flags=re.S)
+        field_type = _type(first.group(1)) if first else None
+        if field_type is None or "[" in statement or "*" in statement or "&" in statement:
+            raise ValueError(f"field {statement!r}: fields must be scalars (std::int64_t, double, float, bool, "
+                             "Value, ...) or std::array<scalar, k>")
+        for name in [first.group(2)] + declarators[1:]:
+            fields.append((name, *field_type))
+    if not fields:
+        raise ValueError("struct Attribute has no fields")
+    if w_parameters is None or not re.search(r"\boplus\s*\(", flat):
+        raise ValueError("struct Attribute must have static functions w(...) and oplus(a, b)")
+    names, aux = [], []
+    for parameter in w_parameters:
+        name = re.findall(r"\w+", parameter)[-1]
+        names.append(name)
+        if name in INPUTS:
+            continue
+        if name in _LEAFFIX_ARGUMENTS or name.startswith("aux_"):
+            raise ValueError(f"w's parameter {name!r}: the name of a leaffix argument; rename it")
+        parameter_type = _type(parameter[:parameter.rindex(name)]) if "[" not in parameter else None
+        if parameter_type is None:
+            raise ValueError(f"w's parameter {parameter!r}: an array's element must be a scalar "
+                             "(float, double, std::uint8_t, ..., Index or Value) or std::array<scalar, k>")
+        aux.append((name, *parameter_type))
+    return fields, names, aux
+
+
+class Attribute:
+    """A compiled leaffix attribute (see the module's documentation)."""
+
+    def __init__(self, code):
+        self.code = code
+        self._fields, self.inputs, self.aux = _parse(code)
+        self.needs_image = any(INPUTS[name][1] for name in self.inputs if name in INPUTS)
+        self.needs_parents = any(INPUTS[name][2] for name in self.inputs if name in INPUTS)
+        self._libraries = {}
+
+    def dtype(self, value="float32"):
+        """The result's fields for images of type value (a field of type Value
+        has the image's type)."""
+        value = np.dtype(value)
+        return np.dtype([(name, _numpy_type(t, value)) if k is None else (name, _numpy_type(t, value), (k,))
+                         for name, t, k in self._fields], align=True)
+
+    def source(self, value="float32"):
+        """The C++ file compiled for images of type value (uint8, ..., int64, float32 or float64)."""
+        dtype = self.dtype(value)
+        return _SOURCE.format(
+            value=_VALUE_TYPES[np.dtype(value).str], user=self.code.strip("\n"), itemsize=dtype.itemsize,
+            offsets="\n".join(f"static_assert(offsetof(Attribute, {name}) == {dtype.fields[name][1]}, "
+                              f"\"field {name}\");" for name in dtype.names),
+            aux="".join(f"        const {_cpp_type(t, k)}* PMT_RESTRICT aux_{name} = "
+                        f"static_cast<const {_cpp_type(t, k)}*>(aux_data[{i}]);\n"
+                        for i, (name, t, k) in enumerate(self.aux)),
+            inputs="".join(f"            {INPUTS[name][0]}\n" if name in INPUTS
+                           else f"            const auto {name} = aux_{name}[v];\n" for name in self.inputs),
+            arguments=", ".join(self.inputs))
+
+    def build(self, value="float32"):
+        """Compiles the attribute for images of type value, or loads it from the
+        cache (leaffix does this at its first call for each type)."""
+        self._function(np.dtype(value))
+
+    def _function(self, value):
+        if value.str in self._libraries:
+            return self._libraries[value.str]
+        source = self.source(value)
+        digest = hashlib.sha256((source + "\0" + CXX + " ".join(FLAGS + INCLUDES)).encode()).hexdigest()[:24]
+        os.makedirs(CACHE, exist_ok=True)
+        library = os.path.join(CACHE, f"leaffix_{digest}.so")
+        if not os.path.exists(library):
+            with tempfile.TemporaryDirectory(dir=CACHE) as tmp:  # same filesystem: the rename below is atomic
+                cpp = os.path.join(tmp, "attribute.cpp")
+                with open(cpp, "w") as f:
+                    f.write(source)
+                built = os.path.join(tmp, "attribute.so")
+                command = [CXX, *FLAGS, *(f"-I{d}" for d in INCLUDES), "-shared", "-fPIC", "-pthread",
+                           cpp, "-o", built]
+                result = subprocess.run(command, capture_output=True, text=True)
+                if result.returncode != 0:
+                    raise RuntimeError("compiling the attribute failed:\n" + result.stderr)
+                os.replace(built, library)  # atomic: other processes see a whole library or none
+        function = ctypes.CDLL(library).pmt_jit_leaffix
+        function.restype = ctypes.c_int
+        function.argtypes = [ctypes.c_void_p, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                             ctypes.c_void_p,
+                             ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64,
+                             ctypes.c_char_p, ctypes.c_uint64]
+        self._libraries[value.str] = function
+        return function
+
+    def leaffix(self, edges, image=None, parents=None, shape=None, threads=0, **arrays):
+        """The attribute of every node's subtree: a structured array, one row
+        per node. edges: pypmt.sort_edges(parents). image: for f and
+        par_f, and its shape for the coordinates (else pass shape);
+        parents: pypmt.maxtree's, for par_f; arrays: one per parameter
+        of w not among the module's pixel inputs, by its name."""
+        edges = np.ascontiguousarray(edges)
+        if edges.ndim != 2 or edges.shape[1] != 2 or edges.dtype != np.uint32:
+            raise ValueError("edges must be pypmt.sort_edges' (n, 2) uint32 array (images of fewer than 2^32 pixels)")
+        n = edges.shape[0]
+        if image is not None:
+            image = np.ascontiguousarray(image)
+            if image.dtype.str not in _VALUE_TYPES:
+                raise ValueError("image must be uint8, uint16, uint32, uint64, int8, int16, int32, int64, float32 or float64")
+            if image.size != n:
+                raise ValueError("image must have one value per node")
+            shape = image.shape if shape is None else shape
+        elif self.needs_image:
+            raise ValueError("w uses f or par_f: pass image=")
+        if parents is not None:
+            parents = np.ascontiguousarray(parents).reshape(-1)
+            if parents.dtype != np.uint32:
+                raise ValueError("parents must be uint32 (pypmt.maxtree's)")
+            if parents.size != n:
+                raise ValueError("parents must have one entry per node")
+        elif self.needs_parents:
+            raise ValueError("w uses par_f: pass parents= (pypmt.maxtree's)")
+        shape = tuple(shape) if shape is not None else (n,)
+        if int(np.prod(shape)) != n:
+            raise ValueError("shape does not match the number of nodes")
+        value = image.dtype if image is not None else np.dtype("float32")
+        if set(arrays) != {name for name, _, _ in self.aux}:
+            raise ValueError(f"pass the arrays w takes by keyword: {', '.join(name for name, _, _ in self.aux) or 'none'}"
+                             f" (got {', '.join(arrays) or 'none'})")
+        aux = []
+        for name, element, k in self.aux:
+            dtype = _numpy_type(element, value)
+            array = np.asarray(arrays[name])
+            if k is None and array.size != n:
+                raise ValueError(f"{name} must have one value per pixel")
+            if k is not None and (array.ndim < 1 or array.shape[-1] != k or array.size != n * k):
+                raise ValueError(f"{name} must have {k} values per pixel (shape image.shape + ({k},))")
+            if not np.can_cast(array.dtype, dtype, "safe"):
+                raise ValueError(f"{name}: {array.dtype} does not convert safely to {dtype} (w's parameter type)")
+            aux.append(np.ascontiguousarray(array, dtype=dtype).reshape(-1))
+        aux_data = (ctypes.c_void_p * max(len(aux), 1))(*(a.ctypes.data for a in aux))
+        extents = list(reversed(shape)) + [1] * (3 - len(shape))
+        out = np.empty(n, dtype=self.dtype(value))
+        error = ctypes.create_string_buffer(1024)
+        status = self._function(value)(
+            edges.ctypes.data, n, out.ctypes.data, image.ctypes.data if image is not None else None,
+            parents.ctypes.data if parents is not None else None, aux_data, extents[0], extents[1], extents[2], threads,
+            error, len(error))
+        if status != 0:
+            raise RuntimeError(error.value.decode())
+        return out
+
+
+def compile(code):
+    """An Attribute from C++ code that defines struct Attribute with static
+    w(...) and oplus(a, b); compiled at its first leaffix."""
+    return Attribute(code)

@@ -1,1 +1,55 @@
-build
+# Build output
+build/
+build-*/
+cmake-build-*/
+out/
+
+# Benchmark output (bench/maxtree_compare.py --out results)
+results/
+
+# CMake
+CMakeCache.txt
+CMakeFiles/
+CMakeUserPresets.json
+cmake_install.cmake
+CTestTestfile.cmake
+Testing/
+_deps/
+install_manifest.txt
+compile_commands.json
+
+# Object files and binaries
+*.o
+*.obj
+*.a
+*.lib
+*.so
+*.so.*
+*.dylib
+*.dll
+*.exe
+*.out
+*.app
+*.pdb
+*.ilk
+
+# Precompiled headers
+*.gch
+*.pch
+
+# Dependency managers
+vcpkg_installed/
+conan/
+
+# Editors and IDEs
+.vscode/
+.idea/
+.vs/
+*.swp
+*~
+.cache/
+.clangd/
+
+# OS
+.DS_Store
+Thumbs.db
