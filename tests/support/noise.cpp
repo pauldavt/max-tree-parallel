@@ -19,7 +19,7 @@ namespace pmt {
 
 namespace {
 
-using cd = std::complex<double>;
+using Complex = std::complex<double>;
 
 // f(begin, end) for every chunk of [0, n), in parallel on the thread pool.
 template <class F>
@@ -30,46 +30,63 @@ void for_chunks(std::size_t n, F&& f) {
     });
 }
 
-// In-place iterative radix-2 FFT; n must be a power of two.
-void fft(std::vector<cd>& a, bool inverse) {
-    const std::size_t n = a.size();
-    for (std::size_t i = 1, j = 0; i < n; ++i) {
-        std::size_t bit = n >> 1;
-        for (; j & bit; bit >>= 1) j ^= bit;
-        j ^= bit;
-        if (i < j) std::swap(a[i], a[j]);
-    }
-    for (std::size_t len = 2; len <= n; len <<= 1) {
-        const double ang = 2 * std::numbers::pi / static_cast<double>(len) * (inverse ? 1 : -1);
-        const cd wlen(std::cos(ang), std::sin(ang));
-        for (std::size_t i = 0; i < n; i += len) {
-            cd w(1);
-            for (std::size_t j = 0; j < len / 2; ++j) {
-                const cd u = a[i + j], v = a[i + j + len / 2] * w;
-                a[i + j] = u + v;
-                a[i + j + len / 2] = u - v;
-                w *= wlen;
+// exp(-2 pi i k / n) for k in [0, n / 2): the twiddle factors of a
+// transform of length n, each computed directly (no accumulated rounding).
+std::vector<Complex> twiddle_table(std::size_t n) {
+    std::vector<Complex> table(n / 2);
+    for (std::size_t k = 0; k < table.size(); ++k)
+        table[k] = std::polar(1.0, -2 * std::numbers::pi * static_cast<double>(k) / static_cast<double>(n));
+    return table;
+}
+
+// Unnormalized DFT of `values` (length n, a power of two; inverse: the
+// conjugate twiddles), in place, by the Stockham method with decimation in
+// frequency: each pass halves the sub-transform length `span` and doubles
+// the number of interleaved sub-transforms `count`, moving the data between
+// `values` and `scratch` (length n), so no bit-reversal pass is needed.
+// The method: the Stockham autosort FFT, as in C. Van Loan, Computational
+// Frameworks for the Fast Fourier Transform (SIAM, 1992), section 1.7, after
+// W. T. Cochran et al., "What is the fast Fourier transform?", Proc. IEEE
+// 55(10), 1967.
+void fft(std::vector<Complex>& values, std::vector<Complex>& scratch, const std::vector<Complex>& twiddles, bool inverse) {
+    const std::size_t n = values.size();
+    Complex* from = values.data();
+    Complex* to = scratch.data();
+    for (std::size_t span = n, count = 1; span > 1; span /= 2, count *= 2) {
+        const std::size_t half = span / 2;
+        for (std::size_t p = 0; p < half; ++p) {
+            const Complex t = inverse ? std::conj(twiddles[p * count]) : twiddles[p * count];
+            const Complex* top = from + count * p;
+            const Complex* bottom = from + count * (p + half);
+            Complex* even = to + count * (2 * p);
+            Complex* odd = even + count;
+            for (std::size_t q = 0; q < count; ++q) {
+                even[q] = top[q] + bottom[q];
+                odd[q] = (top[q] - bottom[q]) * t;
             }
         }
+        std::swap(from, to);
     }
+    if (from != values.data()) std::copy(from, from + n, values.data());
 }
 
 // FFT along one axis of a 3D array (x-fastest layout), parallel over lines.
-void fft_axis(std::vector<cd>& data, const Shape& s, int axis, bool inverse) {
+void fft_axis(std::vector<Complex>& data, const Shape& s, int axis, bool inverse) {
     const auto& sz = s.size;
     const std::size_t n = static_cast<std::size_t>(sz[axis]);
     if (n == 1) return;
     const std::size_t stride = axis == 0 ? 1 : axis == 1 ? sz[0] : static_cast<std::size_t>(sz[0]) * sz[1];
     const int a1 = axis == 0 ? 1 : 0, a2 = axis == 2 ? 1 : 2;  // the other two axes
     const std::size_t lines = static_cast<std::size_t>(sz[a1]) * sz[a2];
+    const std::vector<Complex> twiddles = twiddle_table(n);
     numa::Topology::system()->parallel_for(lines, [&](std::size_t line) {
         std::array<std::size_t, 3> c{0, 0, 0};
         c[a1] = line % sz[a1];
         c[a2] = line / sz[a1];
         const std::size_t base = c[0] + sz[0] * (c[1] + static_cast<std::size_t>(sz[1]) * c[2]);
-        std::vector<cd> buf(n);
+        std::vector<Complex> buf(n), scratch(n);
         for (std::size_t i = 0; i < n; ++i) buf[i] = data[base + i * stride];
-        fft(buf, inverse);
+        fft(buf, scratch, twiddles, inverse);
         for (std::size_t i = 0; i < n; ++i) data[base + i * stride] = buf[i];
     });
 }
@@ -85,7 +102,7 @@ Image<float> power_law_noise(const Shape& shape, double beta, std::uint64_t seed
 
     // White noise: pair j of normal values fills elements 2j and 2j + 1, in
     // parallel (counter-based, so the same for any thread count).
-    std::vector<cd> data(shape.count());
+    std::vector<Complex> data(shape.count());
     const Random random(seed);
     const std::size_t n = data.size();
     for_chunks((n + 1) / 2, [&](std::size_t begin, std::size_t end) {
