@@ -117,6 +117,9 @@ void test_const_and_deduction() {
 }
 
 // Deterministic hash, so a "random" keep/drop decision is reproducible.
+// SplitMix64's step: the seed plus the golden-ratio increment, then its
+// finalizer (G. L. Steele, D. Lea and C. H. Flood, OOPSLA 2014; S. Vigna's
+// public-domain splitmix64.c).
 std::uint64_t mix(std::uint64_t x) {
     x += 0x9e3779b97f4a7c15ULL;
     x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;

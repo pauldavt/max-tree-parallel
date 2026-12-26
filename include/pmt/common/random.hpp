@@ -7,6 +7,9 @@
 // the result never depends on the thread count or the scheduling. The hash is
 // the SplitMix64 finalizer of key + i * gamma (the SplitMix64 sequence, which
 // passes BigCrush), with the key itself a hash of the seed and the stream.
+// SplitMix64: G. L. Steele, D. Lea and C. H. Flood, "Fast splittable
+// pseudorandom number generators", OOPSLA 2014; the constants are those of
+// S. Vigna's public-domain splitmix64.c.
 //
 // The conversions below take raw 64-bit words, so they work with any source
 // of random bits (Random::bits, std::mt19937_64, ...):
